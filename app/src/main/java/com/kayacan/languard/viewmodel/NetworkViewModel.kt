@@ -1,6 +1,7 @@
 package com.kayacan.languard.viewmodel
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Application
 import android.app.NotificationManager
 import android.content.Context
@@ -31,6 +32,8 @@ import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 class NetworkViewModel(application: Application) : AndroidViewModel(application) {
     private val db = NetworkDatabaseHelper(application)
@@ -152,7 +155,7 @@ class NetworkViewModel(application: Application) : AndroidViewModel(application)
                 if (!_isScanning.value) {
                     startNetworkScan(isBackgroundWatchdog = true)
                 }
-                delay(45_000)
+                delay(45.seconds)
             }
         }
     }
@@ -246,6 +249,19 @@ class NetworkViewModel(application: Application) : AndroidViewModel(application)
             _isScanning.value = false
             _scanProgress.value = 1f
             if (info.localIp != "0.0.0.0") {
+                withContext(Dispatchers.IO) {
+                    val staleGhosts = db.getAllDevices().filter { d ->
+                        d.ipAddress !in onlineIps &&
+                                d.customAlias.isBlank() &&
+                                d.notes.isBlank() &&
+                                d.trustStatus == TrustStatus.UNKNOWN &&
+                                d.openPorts.isBlank() &&
+                                d.hostname.isBlank() &&
+                                d.macAddress.startsWith("Gizli")
+                    }
+                    staleGhosts.forEach { db.deleteDevice(it.id) }
+                    _devices.value = db.getAllDevices().map { it.copy(isOnline = it.ipAddress in onlineIps) }
+                }
                 _scanStatusText.value = "Tarama doğrulandı: ${onlineIps.size} aktif cihaz bulundu."
             }
         }
@@ -458,6 +474,7 @@ $alertsJson
 }"""
     }
 
+    @SuppressLint("MissingPermission")
     private fun sendSystemAlertNotification(title: String, message: String) {
         val ctx = getApplication<Application>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -624,7 +641,7 @@ $alertsJson
             while (isActive && seq <= 40) {
                 val res = NetworkScannerEngine.pingOnce(cleanTarget, seq++)
                 _pingLogs.value = listOf(res) + _pingLogs.value
-                delay(850)
+                delay(850.milliseconds)
             }
             _isPinging.value = false
         }
@@ -687,7 +704,6 @@ $alertsJson
     }
 
     override fun onCleared() {
-        super.onCleared()
         scanJob?.cancel()
         watchdogJob?.cancel()
         pingJob?.cancel()

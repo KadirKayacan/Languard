@@ -22,7 +22,6 @@ import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStreamReader
-import java.net.ConnectException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
@@ -185,11 +184,10 @@ object NetworkScannerEngine {
             return@withContext
         }
 
-        val neighborMacs = readNeighborMacTable()
-
         onProgress(0.04f, "SSDP/UPnP ve mDNS/Bonjour çoklu yayın keşfi başlatılıyor...")
         val ssdpDevices = discoverSsdpDevices()
         val mdnsDevices = discoverMdnsDevices()
+        val initialNeighborMacs = readNeighborMacTable()
 
         val targetIps = linkedSetOf<String>()
         if (netInfo.gatewayIp != "0.0.0.0") targetIps.add(netInfo.gatewayIp)
@@ -199,7 +197,8 @@ object NetworkScannerEngine {
         }
 
         val total = targetIps.size
-        val semaphore = Semaphore(64)
+        // Çekirdek ARP tablosu taşmasını (gc_thresh1=128) ve sahte RST yanıtlarını önlemek için dengeli eşzamanlılık
+        val semaphore = Semaphore(24)
         var completed = 0
 
         coroutineScope {
@@ -211,13 +210,13 @@ object NetworkScannerEngine {
                             gatewayIp = netInfo.gatewayIp,
                             localIp = netInfo.localIp,
                             gatewayBssid = netInfo.bssid,
-                            arpMac = neighborMacs[targetIp],
+                            arpMac = initialNeighborMacs[targetIp],
                             ssdpInfo = ssdpDevices[targetIp],
                             mdnsInfo = mdnsDevices[targetIp],
                             deepScan = false
                         ).first
                         completed++
-                        if (completed % 12 == 0 || completed == total) {
+                        if (completed % 10 == 0 || completed == total) {
                             onProgress(0.10f + (completed.toFloat() / total) * 0.90f, "Taranıyor: $targetIp ($completed/$total)")
                         }
                         if (device != null) {
@@ -265,23 +264,18 @@ object NetworkScannerEngine {
             }
         }
 
+        // Yalnızca gerçek TCP SYN/ACK (başarılı bağlantı) kanıt sayılır; ECONNREFUSED/RST tek başına kanıt sayılmaz
         val quickProbePorts = listOf(80, 443, 22, 445, 135, 53, 8080, 554, 62078)
         for (port in quickProbePorts) {
             val t0 = System.currentTimeMillis()
             try {
                 Socket().use { socket ->
-                    socket.connect(InetSocketAddress(ip, port), 170)
+                    socket.connect(InetSocketAddress(ip, port), 160)
                     val rtt = (System.currentTimeMillis() - t0).coerceAtLeast(1)
                     reachable = true
                     if (bestRtt < 0 || rtt < bestRtt) bestRtt = rtt
                     proofSteps.add("TCP Port $port SYN/ACK açık (${rtt} ms)")
                 }
-                break
-            } catch (_: ConnectException) {
-                val rtt = (System.currentTimeMillis() - t0).coerceAtLeast(1)
-                reachable = true
-                if (bestRtt < 0 || rtt < bestRtt) bestRtt = rtt
-                proofSteps.add("TCP Port $port RST yanıtı alındı — cihaz aktif (${rtt} ms)")
                 break
             } catch (_: Exception) {
             }
@@ -296,13 +290,24 @@ object NetworkScannerEngine {
             proofSteps.add("mDNS/Bonjour UDP 5353 yanıtı alındı ($mdnsInfo)")
         }
 
+        // Komşuluk tablosundaki benzersiz MAC adresi (Proxy ARP çakışmaları hariç) fiziksel cihaz kanıtıdır
+        val rawNeighborMac = arpMac ?: readNeighborMacTable()[ip]
+        val validUniqueMac = rawNeighborMac?.takeIf { mac ->
+            isGateway || !mac.equals(gatewayBssid, ignoreCase = true)
+        }
+        if (!isSelf && !isGateway && !validUniqueMac.isNullOrBlank()) {
+            reachable = true
+        }
+
+        val netbiosName = if (reachable || isGateway) queryNetBiosName(ip) else ""
+        if (netbiosName.isNotBlank()) {
+            reachable = true
+            proofSteps.add("NetBIOS UDP 137 adı çözüldü: $netbiosName")
+        }
+
         if (!reachable && !isGateway) return Pair(null, emptyList())
         if (bestRtt < 0) bestRtt = 1
 
-        val netbiosName = queryNetBiosName(ip)
-        if (netbiosName.isNotBlank()) {
-            proofSteps.add("NetBIOS UDP 137 adı çözüldü: $netbiosName")
-        }
         val reverseDns = try {
             val host = InetAddress.getByName(ip).canonicalHostName
             if (host != ip) host else ""
@@ -322,15 +327,14 @@ object NetworkScannerEngine {
             proofSteps.add("Port ${p.port}/TCP (${p.serviceName}) açık [${p.latencyMs} ms] [${p.cweId}]${if (p.banner.isNotBlank()) " -> ${p.banner}" else ""}")
         }
 
-        val liveNeighborMac = arpMac ?: readNeighborMacTable()[ip]
         val mac = when {
             isGateway && gatewayBssid != "00:00:00:00:00:00" -> {
                 proofSteps.add("Gateway BSSID eşleşmesi: $gatewayBssid")
                 gatewayBssid
             }
-            !liveNeighborMac.isNullOrBlank() -> {
-                proofSteps.add("Kernel Komşuluk Tablosu MAC kaydı: $liveNeighborMac")
-                liveNeighborMac
+            !validUniqueMac.isNullOrBlank() -> {
+                proofSteps.add("Komşuluk Tablosu MAC kaydı: $validUniqueMac")
+                validUniqueMac
             }
             else -> "Gizli (Android 10+ MAC Koruması)"
         }
@@ -490,7 +494,7 @@ object NetworkScannerEngine {
         withContext(Dispatchers.IO) {
             val safeStart = startPort.coerceIn(1, 65535)
             val safeEnd = endPort.coerceIn(safeStart, (safeStart + 2000).coerceAtMost(65535))
-            val semaphore = Semaphore(48)
+            val semaphore = Semaphore(32)
             val knownMap = commonPorts.associateBy { it.port }
 
             coroutineScope {
@@ -567,7 +571,7 @@ object NetworkScannerEngine {
         val targetList = if (deepScan) commonPorts else commonPorts.filter {
             it.port in setOf(21, 22, 23, 53, 80, 135, 139, 443, 445, 554, 1883, 3389, 5900, 8080, 62078)
         }
-        val timeout = if (deepScan) 380 else 190
+        val timeout = if (deepScan) 380 else 180
         val found = mutableListOf<PortDetail>()
 
         for (spec in targetList) {
@@ -703,17 +707,17 @@ object NetworkScannerEngine {
         try {
             DatagramSocket().use { socket ->
                 socket.soTimeout = 850
-                val query = buildDnsPtrQuery("_services._dns-sd._udp.local")
-                val packet = DatagramPacket(
-                    query,
-                    query.size,
-                    InetAddress.getByName("224.0.0.251"),
-                    5353
+                val mdnsAddr = InetAddress.getByName("224.0.0.251")
+                val queries = listOf(
+                    buildDnsPtrQuery("_services._dns-sd._udp.local"),
+                    buildDnsPtrQuery("_companion-link._tcp.local")
                 )
-                socket.send(packet)
+                for (q in queries) {
+                    socket.send(DatagramPacket(q, q.size, mdnsAddr, 5353))
+                }
 
                 val buf = ByteArray(2048)
-                val end = System.currentTimeMillis() + 900
+                val end = System.currentTimeMillis() + 950
                 while (System.currentTimeMillis() < end) {
                     val resp = DatagramPacket(buf, buf.size)
                     socket.receive(resp)
@@ -807,7 +811,7 @@ object NetworkScannerEngine {
     private fun queryNetBiosName(ip: String): String {
         return try {
             DatagramSocket().use { socket ->
-                socket.soTimeout = 220
+                socket.soTimeout = 200
                 val query = byteArrayOf(
                     0x13, 0x37, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                     0x20, 0x43, 0x4B, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
@@ -961,8 +965,6 @@ object NetworkScannerEngine {
 
             val dnsServers = listOf("1.1.1.1", "8.8.8.8")
             val results = mutableListOf<String>()
-
-            // 1 = A (IPv4), 28 = AAAA (IPv6), 15 = MX, 2 = NS
             val recordTypes = listOf(1, 28, 15, 2)
 
             for (qType in recordTypes) {
@@ -1281,8 +1283,6 @@ object NetworkScannerEngine {
                 "https://$trimmed"
             }
 
-            // Yerel cihazların kendinden imzalı (Self-Signed) sertifikalarını da inceleyebilmek için
-            // önce standart sistem CA doğrulaması denenir, başarısız olursa bayrak işaretlenerek incelenir.
             var hasUntrustedCert = false
             val url = URL(urlStr)
             var conn = url.openConnection() as HttpURLConnection
@@ -1292,7 +1292,7 @@ object NetworkScannerEngine {
 
             try {
                 conn.connect()
-            } catch (sslErr: SSLHandshakeException) {
+            } catch (_: SSLHandshakeException) {
                 hasUntrustedCert = true
                 val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
                     override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
@@ -1393,6 +1393,7 @@ object NetworkScannerEngine {
             proc.waitFor()
             val macRegex = Regex("([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
             for (line in lines) {
+                if (line.contains("FAILED") || line.contains("INCOMPLETE")) continue
                 val ipPart = line.substringBefore(" ").trim()
                 val macMatch = macRegex.find(line)
                 if (ipPart.contains(".") && macMatch != null && macMatch.value != "00:00:00:00:00:00") {
